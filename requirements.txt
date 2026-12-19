@@ -1,7 +1,9 @@
 flask
 flask-cors
-spotipy
+spotipy>=2.24,<3
 python-dotenv
 gunicorn
 requests
 redis>=5.0.0
+Pillow>=11.3.0
+urllib3>=2.2,<3
