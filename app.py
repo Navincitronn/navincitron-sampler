@@ -5,8 +5,6 @@ import csv
 import hashlib
 import hmac
 import io
-import ipaddress
-import socket
 import json
 import os
 import random
@@ -22,19 +20,17 @@ from concurrent.futures import ThreadPoolExecutor
 from functools import lru_cache
 from html import escape as html_escape, unescape as html_unescape
 from html.parser import HTMLParser
-from collections import OrderedDict, deque
+from collections import deque
 from datetime import timedelta
 from pathlib import Path
 from typing import Any
 from urllib.error import HTTPError, URLError
-from urllib.parse import quote, quote_plus, unquote, urlencode, urljoin, urlparse, urlsplit
+from urllib.parse import quote, quote_plus, unquote, urlencode, urlparse
 from urllib.request import Request, urlopen
 
 
 from dotenv import load_dotenv
-from flask import Flask, jsonify, redirect, request, send_file, send_from_directory, session, url_for
-from PIL import Image
-import urllib3
+from flask import Flask, jsonify, redirect, request, send_from_directory, session
 from flask_cors import CORS
 
 try:
@@ -1028,11 +1024,6 @@ def normalize_topster_cover_cache(value: Any) -> dict[str, Any]:
             "selectedManually": bool(item.get("selectedManually")),
             "savedAt": str(item.get("savedAt") or time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())),
         }
-        if item.get("source") == "Spotify" and isinstance(item.get("spotifyAlbum"), str):
-            normalized[key]["spotifyAlbum"] = item["spotifyAlbum"].strip()[:512]
-        fallback = item.get("fallbackImageSrc")
-        if isinstance(fallback, str) and fallback.startswith(("http://", "https://")) and fallback != image_src:
-            normalized[key]["fallbackImageSrc"] = fallback
     return normalized
 
 
@@ -3019,300 +3010,6 @@ def topster_admin_status():
     )
 
 
-# Named, inline artwork is a list-only presentation of a published cover.
-# The editor and Redis/JSON continue to use the provider's original URL.
-_ARTWORK_PORTRAITS = {
-    "rolling_stone_greatest_artists_2010": ("rolling_stone_greatest_artists_2010", {"webp"}),
-    "rolling_stone_greatest_guitarists_2011": ("rolling_stone_guitarists", {"png", "jpg"}),
-    "rolling_stone_greatest_guitarists_2023": ("rolling_stone_guitarists", {"png", "jpg"}),
-    "rolling_stone_greatest_singers_of_all_time_2008": ("rolling_stone_greatest_singers_of_all_time_2008", {"webp"}),
-    "rolling_stone_greatest_singers_of_all_time_2023": ("rolling_stone_greatest_singers_of_all_time_2023", {"png"}),
-}
-_ARTWORK_SOURCE_LIMIT = 24 * 1024 * 1024
-_ARTWORK_PIXEL_LIMIT = 24_000_000
-_ARTWORK_CACHE_LIMIT = 32 * 1024 * 1024
-_artwork_indexes: dict[str, tuple[float, dict[str, str]]] = {}
-_artwork_index_lock = threading.RLock()
-_artwork_cache: OrderedDict[str, tuple[float, bytes, str]] = OrderedDict()
-_artwork_cache_size = 0
-_artwork_cache_lock = threading.Lock()
-_artwork_fetch_locks = [threading.Lock() for _ in range(64)]
-_artwork_decode_slots = threading.BoundedSemaphore(2)
-
-
-def topster_artwork_index(source: str, cache: dict) -> dict[str, str]:
-    # Build once per published source, not one Redis download per tile.
-    urls = {
-        url
-        for item in cache.values() if isinstance(item, dict)
-        for url in (item.get("imageSrc"), item.get("fallbackImageSrc"))
-        if isinstance(url, str) and url.startswith(("https://", "http://"))
-    }
-    by_id = {hashlib.sha256(url.encode()).hexdigest(): url for url in urls}
-    with _artwork_index_lock:
-        _artwork_indexes[source] = (time.monotonic(), by_id)
-    return {url: key for key, url in by_id.items()}
-
-
-def topster_artwork_source(source: str, artwork_id: str) -> str:
-    # Resolving an ID never accepts a caller-supplied URL or filesystem path.
-    if re.fullmatch(r"[a-f0-9]{64}", artwork_id):
-        with _artwork_index_lock:
-            loaded_at, index = _artwork_indexes.get(source, (0.0, {}))
-            elapsed = time.monotonic() - loaded_at
-            if not loaded_at or elapsed > 300 or (artwork_id not in index and elapsed > 3):
-                # Another worker may have served the shared store request.
-                topster_artwork_index(source, get_topster_cover_cache(source))
-                index = _artwork_indexes[source][1]
-            return index.get(artwork_id, "")
-
-    # Some artist pages construct a default portrait without any cache entry.
-    # Constrain these to known directories, extensions and one slug component.
-    if source in _ARTWORK_PORTRAITS:
-        directory, extensions = _ARTWORK_PORTRAITS[source]
-        match = re.fullmatch(r"portrait-([\w]{1,240})\.(png|jpg|webp)", artwork_id)
-        if match and match[2] in extensions:
-            filename = f"{match[1]}.{match[2]}"
-            return f"{FRONTEND_ORIGIN}/{directory}/{quote(filename)}"
-    return ""
-
-
-def topster_artwork_connection(url: str, remaining: float):
-    # Resolve and pin a public IP on every hop, including redirects. Keep the
-    # original hostname for HTTP Host, TLS certificate verification and SNI.
-    parts = urlsplit(url)
-    if (len(url) > 8192 or parts.scheme not in {"http", "https"} or not parts.hostname
-            or parts.username is not None or parts.password is not None
-            or "\\" in parts.netloc or "%" in parts.netloc):
-        raise ValueError("Invalid cover origin")
-    tls = parts.scheme == "https"
-    port = 443 if tls else 80
-    if parts.port not in (None, port):
-        raise ValueError("Invalid cover port")
-    host = parts.hostname.encode("idna").decode("ascii")
-    addresses = [
-        ipaddress.ip_address(record[4][0])
-        for record in socket.getaddrinfo(host, port, type=socket.SOCK_STREAM)
-    ]
-    if not addresses or any(
-        not ip.is_global or ip.is_multicast or ip.is_reserved
-        or (ip.version == 6 and (ip.ipv4_mapped or ip.sixtofour or ip.teredo
-                                 or ip in ipaddress.ip_network("64:ff9b::/96")))
-        for ip in addresses
-    ):
-        raise ValueError("Non-public cover address")
-    address = str(min(addresses, key=lambda ip: ip.version))
-    timeout = urllib3.Timeout(total=remaining, connect=min(4.0, remaining), read=min(6.0, remaining))
-    if tls:
-        pool = urllib3.HTTPSConnectionPool(
-            address, port, server_hostname=host, assert_hostname=host,
-            cert_reqs="CERT_REQUIRED", timeout=timeout
-        )
-    else:
-        pool = urllib3.HTTPConnectionPool(address, port, timeout=timeout)
-    target = quote(parts.path or "/", safe="/%:@!$&'()*+,;=-._~")
-    if parts.query:
-        target += "?" + quote(parts.query, safe="/?%:@!$&'()*+,;=-._~")
-    return pool, target, f"[{host}]" if ":" in host else host
-
-
-def fetch_topster_artwork(url: str) -> bytes:
-    deadline = time.monotonic() + 14
-    for _ in range(5):
-        remaining = deadline - time.monotonic()
-        if remaining <= 0:
-            raise TimeoutError("Cover request expired")
-        pool, target, host = topster_artwork_connection(url, remaining)
-        with pool:
-            response = pool.urlopen(
-                "GET", target, retries=False, redirect=False, preload_content=False,
-                decode_content=False, headers={
-                    "Host": host, "User-Agent": "Navincitron/1.0 (Topster artwork)",
-                    "Accept": "image/jpeg,image/png,image/*;q=0.9", "Accept-Encoding": "identity",
-                },
-            )
-            try:
-                if response.status in (301, 302, 303, 307, 308) and response.headers.get("Location"):
-                    url = urljoin(url, response.headers["Location"])
-                    continue
-                if response.status != 200 or int(response.headers.get("Content-Length", "0")) > _ARTWORK_SOURCE_LIMIT:
-                    raise ValueError("Unavailable or oversized cover")
-                body = io.BytesIO()
-                for chunk in response.stream(65536, decode_content=False):
-                    if time.monotonic() > deadline or body.tell() + len(chunk) > _ARTWORK_SOURCE_LIMIT:
-                        raise ValueError("Cover exceeds transfer limits")
-                    body.write(chunk)
-                return body.getvalue()
-            finally:
-                response.close()
-    raise ValueError("Too many artwork redirects")
-
-
-def topster_artwork_format(data: bytes) -> tuple[bytes, str]:
-    # Identify the actual bytes, even for a .jpg URL that negotiated WebP.
-    # Never resample artwork to the grid cell or re-encode a JPEG or PNG.
-    with _artwork_decode_slots:
-        with Image.open(io.BytesIO(data), formats=("JPEG", "PNG", "WEBP", "GIF", "BMP", "AVIF")) as im:
-            if im.width * im.height > _ARTWORK_PIXEL_LIMIT:
-                raise ValueError("Oversized artwork")
-            if im.format in {"JPEG", "PNG"}:
-                im.verify()
-                return data, "jpg" if im.format == "JPEG" else "png"
-            out = io.BytesIO()
-            # Use the full first frame for animated sources. Preserve alpha,
-            # orientation and the embedded color profile where supplied.
-            im.load()
-            options = {key: im.info[key] for key in ("exif", "icc_profile") if im.info.get(key)}
-            if im.mode not in ("RGBA", "RGB", "L", "LA"):
-                im = im.convert("RGBA")
-            im.save(out, format="PNG", compress_level=0, **options)
-            return out.getvalue(), "png"
-
-
-def cached_topster_artwork(url: str) -> tuple[bytes, str]:
-    global _artwork_cache_size
-    # Coalesce simultaneous loads of the same image. The cache is shared by
-    # aliases and lists, is temporary, and has a byte limit per WSGI process.
-    with _artwork_fetch_locks[hash(url) % len(_artwork_fetch_locks)]:
-        with _artwork_cache_lock:
-            cached = _artwork_cache.get(url)
-            if cached and cached[0] > time.monotonic():
-                _artwork_cache.move_to_end(url)
-                return cached[1], cached[2]
-        data, extension = topster_artwork_format(fetch_topster_artwork(url))
-        with _artwork_cache_lock:
-            old = _artwork_cache.pop(url, None)
-            if old:
-                _artwork_cache_size -= len(old[1])
-            if len(data) <= _ARTWORK_CACHE_LIMIT:
-                _artwork_cache[url] = (time.monotonic() + 900, data, extension)
-                _artwork_cache_size += len(data)
-                while _artwork_cache_size > _ARTWORK_CACHE_LIMIT or len(_artwork_cache) > 2048:
-                    _artwork_cache_size -= len(_artwork_cache.popitem(last=False)[1][1])
-        return data, extension
-
-
-def topster_artwork_filename(name: str, extension: str) -> str:
-    stem = re.sub(r"\.(?:png|jpe?g)$", "", name, flags=re.I)
-    stem = unicodedata.normalize("NFC", stem)
-    stem = re.sub(r'[\s\x00-\x1f\x7f<>:"/\\|?*\u202a-\u202e\u2066-\u2069]', "_", stem)
-    stem = stem.encode()[:200].decode("utf-8", "ignore").strip(". ")
-    if not stem:
-        stem = "Cover"
-    if re.match(r"^(?:con|prn|aux|nul|com\d|lpt\d)(?:\.|$)", stem, re.I):
-        stem = "_" + stem
-    return f"{stem}.{extension}"
-
-
-@app.route("/api/topster-artwork/<source>/<artwork_id>/<filename>", methods=["GET"])
-def serve_topster_artwork(source: str, artwork_id: str, filename: str):
-    if source not in TOPSTER_STORE_KEYS or len(filename) > 300:
-        return "", 404
-    if source == "draft":
-        access_error = require_topster_admin_response()
-        if access_error is not None:
-            return access_error
-    try:
-        url = topster_artwork_source(source, artwork_id)
-        if not url:
-            return "", 404
-        data, extension = cached_topster_artwork(url)
-    except (OSError, ValueError, RuntimeError, SyntaxError, Image.DecompressionBombError, urllib3.exceptions.HTTPError):
-        return "", 502, {"Cache-Control": "no-store"}
-
-    name = topster_artwork_filename(filename, extension)
-    # Use a canonical URL too, for Save Image As implementations that prefer
-    # the last path segment to the filename in Content-Disposition.
-    if filename != name and len(data) <= _ARTWORK_CACHE_LIMIT:
-        response = redirect(url_for("serve_topster_artwork", source=source, artwork_id=artwork_id, filename=name))
-    else:
-        mime = "image/jpeg" if extension == "jpg" else "image/png"
-        response = send_file(io.BytesIO(data), mimetype=mime, download_name=name,
-                             as_attachment=False, etag=hashlib.sha256(data).hexdigest())
-        response.headers["X-Content-Type-Options"] = "nosniff"
-    visibility = "private" if source == "draft" else "public"
-    response.headers["Cache-Control"] = f"{visibility}, max-age=900, no-transform"
-    return response
-
-
-# Only the admin's manual cover picker uses Spotify catalog search. Keep its
-# application token in process memory, separate from playback sessions.
-@lru_cache(maxsize=1)
-def topster_spotify_catalog():
-    from spotipy.cache_handler import MemoryCacheHandler
-    from spotipy.oauth2 import SpotifyClientCredentials
-
-    credentials = SpotifyClientCredentials(cache_handler=MemoryCacheHandler(), requests_timeout=5)
-    return spotipy.Spotify(auth_manager=credentials, requests_timeout=6, requests_session=False)
-
-
-@app.route("/api/topster-spotify-covers", methods=["GET"])
-def topster_spotify_covers():
-    access_error = require_topster_admin_response()
-    if access_error is not None:
-        return access_error
-
-    def error(message: str, status: int):
-        return jsonify(ok=False, error=message), status, {"Cache-Control": "private, no-store"}
-
-    artist = " ".join(request.args.get("artist", "").replace('"', " ").split())
-    album = " ".join(request.args.get("album", "").replace('"', " ").split())
-    if not artist and not album:
-        return error("Enter an artist or album.", 400)
-    if spotipy is None or not all(os.getenv(key, "").strip() for key in ("SPOTIPY_CLIENT_ID", "SPOTIPY_CLIENT_SECRET")):
-        return error("Spotify search needs Spotipy and the server's Spotify client ID and secret.", 503)
-    market = os.getenv("TOPSTER_SPOTIFY_MARKET", "US").strip().upper()
-    if not re.fullmatch("[A-Z]{2}", market):
-        return error("Set TOPSTER_SPOTIFY_MARKET to a two-letter country code.", 503)
-
-    fields = []
-    if artist:
-        fields.append(f'artist:"{artist[:100 if album else 230]}"')
-    if album:
-        fields.append(f'album:"{album[:128 if artist else 230]}"')
-    try:
-        results = topster_spotify_catalog().search(q=" ".join(fields), type="album", limit=10, market=market)
-    except Exception as exc:
-        status = getattr(exc, "http_status", None)
-        if status == 429:
-            after = str((getattr(exc, "headers", None) or {}).get("Retry-After", ""))
-            wait = f" in {after} seconds" if after.isdigit() else " later"
-            return error(f"Spotify rate limit reached. Try again{wait}.", 429)
-        if status in (401, 403) or getattr(exc, "error", None) == "invalid_client":
-            topster_spotify_catalog.cache_clear()
-            return error("Spotify denied catalog access. Check the app credentials and access tier.", 503)
-        return error("Spotify search is unavailable. Try again later or choose another source.", 502)
-
-    if not isinstance(results, dict) or not isinstance(results.get("albums"), dict):
-        return error("Spotify returned an incomplete search response.", 502)
-    candidates = []
-    seen = set()
-    for item in results["albums"].get("items") or []:
-        if not isinstance(item, dict) or not item.get("name"):
-            continue
-        album_id = str(item.get("id") or "")
-        if not re.fullmatch(r"[A-Za-z0-9]{22}", album_id):
-            continue
-        images = [
-            image for image in item.get("images") or []
-            if isinstance(image, dict) and isinstance(image.get("width") or 0, int)
-            and re.fullmatch(r"https://i\.scdn\.co/image/[A-Za-z0-9_-]+", str(image.get("url") or ""))
-        ]
-        image = best_spotify_image(images)
-        if not image or image["url"] in seen:
-            continue
-        seen.add(image["url"])
-        names = [str(a["name"]) for a in item.get("artists") or [] if isinstance(a, dict) and a.get("name")]
-        candidates.append({
-            "title": str(item["name"]),
-            "artist": ", ".join(names) or artist,
-            "imageSrc": image["url"],
-            "href": f"https://open.spotify.com/album/{album_id}",
-            "source": "Spotify",
-        })
-    return jsonify(ok=True, candidates=candidates), 200, {"Cache-Control": "private, no-store"}
-
-
 @app.route("/api/topster-shared-store", methods=["GET", "PUT", "DELETE"])
 def topster_shared_store():
     source_key = normalize_topster_store_key()
@@ -3342,8 +3039,6 @@ def topster_shared_store():
                 "storageBackend": storage_backend,
                 "settings": settings,
                 "coverCache": cover_cache,
-                **({"artworkIds": topster_artwork_index(source_key, cover_cache)}
-                   if request.args.get("artwork") == "1" else {}),
                 "sourceText": source_text.get("text", ""),
                 "sourceSignature": source_text.get("signature", ""),
                 "sourceName": source_text.get("sourceName", ""),
@@ -3364,8 +3059,6 @@ def topster_shared_store():
                 source_map = write_topster_source_map(TOPSTER_COVER_CACHE_FILE, source_key, {})
                 cover_cache = source_map.get(source_key, {})
 
-            with _artwork_index_lock:
-                _artwork_indexes.pop(source_key, None)
             settings = get_topster_settings(source_key)
             source_text = get_topster_source_text(source_key)
         except RuntimeError as error:
@@ -3433,7 +3126,6 @@ def topster_shared_store():
                 write_topster_redis_json("cover_cache", source_key, cover_cache)
             else:
                 write_topster_source_map(TOPSTER_COVER_CACHE_FILE, source_key, cover_cache)
-            topster_artwork_index(source_key, cover_cache)
 
         source_text = get_topster_source_text(source_key)
         if isinstance(payload.get("sourceText"), str):
