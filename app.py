@@ -3010,6 +3010,205 @@ def topster_admin_status():
     )
 
 
+# Only the admin's manual cover picker uses Spotify catalog search. Keep its
+# application token in process memory, separate from playback sessions.
+@lru_cache(maxsize=1)
+def topster_spotify_catalog():
+    from spotipy.cache_handler import MemoryCacheHandler
+    from spotipy.oauth2 import SpotifyClientCredentials
+
+    credentials = SpotifyClientCredentials(cache_handler=MemoryCacheHandler(), requests_timeout=5)
+    return spotipy.Spotify(auth_manager=credentials, requests_timeout=6, requests_session=False)
+
+
+@app.route("/api/topster-spotify-covers", methods=["GET"])
+def topster_spotify_covers():
+    access_error = require_topster_admin_response()
+    if access_error is not None:
+        return access_error
+
+    def error(message: str, status: int):
+        return jsonify(ok=False, error=message), status, {"Cache-Control": "private, no-store"}
+
+    artist = " ".join(request.args.get("artist", "").replace('"', " ").split())
+    album = " ".join(request.args.get("album", "").replace('"', " ").split())
+    if not artist and not album:
+        return error("Enter an artist or album.", 400)
+    if spotipy is None or not all(os.getenv(key, "").strip() for key in ("SPOTIPY_CLIENT_ID", "SPOTIPY_CLIENT_SECRET")):
+        return error("Spotify search needs Spotipy and the server's Spotify client ID and secret.", 503)
+    market = os.getenv("TOPSTER_SPOTIFY_MARKET", "US").strip().upper()
+    if not re.fullmatch("[A-Z]{2}", market):
+        return error("Set TOPSTER_SPOTIFY_MARKET to a two-letter country code.", 503)
+
+    fields = []
+    if artist:
+        fields.append(f'artist:"{artist[:100 if album else 230]}"')
+    if album:
+        fields.append(f'album:"{album[:128 if artist else 230]}"')
+    try:
+        results = topster_spotify_catalog().search(q=" ".join(fields), type="album", limit=10, market=market)
+    except Exception as exc:
+        status = getattr(exc, "http_status", None)
+        if status == 429:
+            after = str((getattr(exc, "headers", None) or {}).get("Retry-After", ""))
+            wait = f" in {after} seconds" if after.isdigit() else " later"
+            return error(f"Spotify rate limit reached. Try again{wait}.", 429)
+        if status in (401, 403) or getattr(exc, "error", None) == "invalid_client":
+            topster_spotify_catalog.cache_clear()
+            return error("Spotify denied catalog access. Check the app credentials and access tier.", 503)
+        return error("Spotify search is unavailable. Try again later or choose another source.", 502)
+
+    if not isinstance(results, dict) or not isinstance(results.get("albums"), dict):
+        return error("Spotify returned an incomplete search response.", 502)
+    candidates = []
+    seen = set()
+    for item in results["albums"].get("items") or []:
+        if not isinstance(item, dict) or not item.get("name"):
+            continue
+        album_id = str(item.get("id") or "")
+        if not re.fullmatch(r"[A-Za-z0-9]{22}", album_id):
+            continue
+        images = [
+            image for image in item.get("images") or []
+            if isinstance(image, dict) and isinstance(image.get("width") or 0, int)
+            and re.fullmatch(r"https://i\.scdn\.co/image/[A-Za-z0-9_-]+", str(image.get("url") or ""))
+        ]
+        image = best_spotify_image(images)
+        if not image or image["url"] in seen:
+            continue
+        seen.add(image["url"])
+        names = [str(a["name"]) for a in item.get("artists") or [] if isinstance(a, dict) and a.get("name")]
+        candidates.append({
+            "title": str(item["name"]),
+            "artist": ", ".join(names) or artist,
+            "imageSrc": image["url"],
+            "href": f"https://open.spotify.com/album/{album_id}",
+            "source": "Spotify",
+        })
+    return jsonify(ok=True, candidates=candidates), 200, {"Cache-Control": "private, no-store"}
+
+
+def topster_artwork_connection(url: str, remaining: float):
+    import ipaddress
+    import socket
+    from urllib.parse import urlsplit
+    import urllib3  # Already installed with requests. Used only on explicit downloads.
+
+    # Resolve and pin a public IP on every hop, including redirects. Keep the
+    # original hostname for HTTP Host, TLS certificate verification and SNI.
+    parts = urlsplit(url)
+    if (len(url) > 8192 or parts.scheme not in {"http", "https"} or not parts.hostname
+            or parts.username is not None or parts.password is not None
+            or "\\" in parts.netloc or "%" in parts.netloc):
+        raise ValueError("Invalid cover origin")
+    tls = parts.scheme == "https"
+    port = 443 if tls else 80
+    if parts.port not in (None, port):
+        raise ValueError("Invalid cover port")
+    host = parts.hostname.encode("idna").decode("ascii")
+    addresses = [
+        ipaddress.ip_address(record[4][0])
+        for record in socket.getaddrinfo(host, port, type=socket.SOCK_STREAM)
+    ]
+    if not addresses or any(
+        not ip.is_global or ip.is_multicast or ip.is_reserved
+        or (ip.version == 6 and (ip.ipv4_mapped or ip.sixtofour or ip.teredo
+                                 or ip in ipaddress.ip_network("64:ff9b::/96")))
+        for ip in addresses
+    ):
+        raise ValueError("Non-public cover address")
+    address = str(min(addresses, key=lambda ip: ip.version))
+    timeout = urllib3.Timeout(total=remaining, connect=min(4.0, remaining), read=min(6.0, remaining))
+    if tls:
+        pool = urllib3.HTTPSConnectionPool(
+            address, port, server_hostname=host, assert_hostname=host,
+            cert_reqs="CERT_REQUIRED", timeout=timeout
+        )
+    else:
+        pool = urllib3.HTTPConnectionPool(address, port, timeout=timeout)
+    target = quote(parts.path or "/", safe="/%:@!$&'()*+,;=-._~")
+    if parts.query:
+        target += "?" + quote(parts.query, safe="/?%:@!$&'()*+,;=-._~")
+    return pool, target, f"[{host}]" if ":" in host else host
+
+
+def fetch_topster_artwork(url: str) -> bytes:
+    from urllib.parse import urljoin
+
+    size_limit = 24 * 1024 * 1024
+    deadline = time.monotonic() + 10
+    for _ in range(5):
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise TimeoutError("Cover request expired")
+        pool, target, host = topster_artwork_connection(url, remaining)
+        with pool:
+            response = pool.urlopen(
+                "GET", target, retries=False, redirect=False, preload_content=False,
+                decode_content=False, headers={
+                    "Host": host, "User-Agent": "Navincitron/1.0 (Topster artwork)",
+                    "Accept": "image/jpeg,image/png,image/*;q=0.9", "Accept-Encoding": "identity",
+                },
+            )
+            try:
+                if response.status in (301, 302, 303, 307, 308) and response.headers.get("Location"):
+                    url = urljoin(url, response.headers["Location"])
+                    continue
+                if response.status != 200 or int(response.headers.get("Content-Length", "0")) > size_limit:
+                    raise ValueError("Unavailable or oversized cover")
+                body = io.BytesIO()
+                for chunk in response.stream(65536, decode_content=False):
+                    if time.monotonic() > deadline or body.tell() + len(chunk) > size_limit:
+                        raise ValueError("Cover exceeds transfer limits")
+                    body.write(chunk)
+                return body.getvalue()
+            finally:
+                response.close()
+    raise ValueError("Too many artwork redirects")
+
+
+@app.route("/api/topster-cover-file", methods=["POST"])
+def topster_cover_file():
+    """On-demand fallback for saves where the browser cannot read the source bytes."""
+    if not request.content_length or request.content_length > 16384:
+        return jsonify(ok=False, error="Invalid cover request."), 400
+    data = request.get_json(silent=True)
+    if not isinstance(data, dict):
+        return jsonify(ok=False, error="Invalid cover request."), 400
+    source, key = data.get("source"), data.get("key")
+    if not isinstance(source, str) or source not in TOPSTER_STORE_KEYS or not isinstance(key, str) or not key:
+        return jsonify(ok=False, error="Invalid cover selection."), 400
+    if source == "draft":
+        access_error = require_topster_admin_response()
+        if access_error is not None:
+            return access_error
+
+    # Use only the published record. Reject stale selections and never treat
+    # a browser-supplied address as a remote URL to fetch.
+    try:
+        item = get_topster_cover_cache(source).get(key)
+    except RuntimeError:
+        return jsonify(ok=False, error="The cover list is unavailable."), 503
+    url = item.get("imageSrc") if isinstance(item, dict) else None
+    if not isinstance(url, str) or not url or url != data.get("imageSrc"):
+        return jsonify(ok=False, error="Reload the list and select the cover again."), 404
+    try:
+        image = fetch_topster_artwork(url)
+    except Exception:
+        return jsonify(ok=False, error="The image source is unavailable."), 502
+    if not (image.startswith((b"\xff\xd8\xff", b"\x89PNG\r\n\x1a\n", b"GIF87a", b"GIF89a", b"BM"))
+            or (image[:4] == b"RIFF" and image[8:12] == b"WEBP")
+            or image[4:12] in (b"ftypavif", b"ftypavis")):
+        return jsonify(ok=False, error="Unsupported cover format."), 415
+
+    # The browser keeps JPEG/PNG intact and converts WebP locally only on Save.
+    return app.response_class(image, mimetype="application/octet-stream", headers={
+        "Cache-Control": "private, no-store",
+        "X-Content-Type-Options": "nosniff",
+        "Content-Disposition": "attachment",
+    })
+
+
 @app.route("/api/topster-shared-store", methods=["GET", "PUT", "DELETE"])
 def topster_shared_store():
     source_key = normalize_topster_store_key()
